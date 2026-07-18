@@ -1,382 +1,148 @@
-from io import BytesIO
+from __future__ import annotations
+
+from pathlib import Path
+import tempfile
 
 import pandas as pd
-import plotly.express as px
 import streamlit as st
 
+from src.extractor import extract_pdf_rows
+from src.normalizer import build_product_master
+from src.exporter import export_excel
 
 st.set_page_config(
-    page_title="ノラネコ原価分析システム",
+    page_title="ノラネコ原価分析 Ver5.0",
     page_icon="🐈",
     layout="wide",
 )
 
-st.title("🐈 ノラネコ原価分析システム")
-st.caption("2025年・2026年 仕入単価比較")
+st.title("🐈 ノラネコ原価分析システム Ver5.0")
+st.caption("仕入伝票PDFから商品明細を直接抽出し、商品マスターを作成します。")
 
+with st.sidebar:
+    st.header("処理設定")
+    year = st.number_input("対象年", min_value=2020, max_value=2100, value=2026, step=1)
+    month = st.number_input("対象月", min_value=1, max_value=12, value=6, step=1)
+    use_ocr = st.checkbox("画像PDFにOCRを使用", value=True)
+    st.caption("OCR結果は必ず画面上で確認・修正してください。")
 
-def load_file(uploaded_file):
-    """ExcelまたはCSVを読み込む"""
-    if uploaded_file is None:
-        return None
+uploaded_files = st.file_uploader(
+    "仕入伝票PDFをまとめて選択",
+    type=["pdf"],
+    accept_multiple_files=True,
+)
 
-    filename = uploaded_file.name.lower()
+if uploaded_files:
+    st.info(f"{len(uploaded_files)}ファイルを選択しています。")
 
-    try:
-        if filename.endswith(".csv"):
-            try:
-                return pd.read_csv(uploaded_file, encoding="utf-8-sig")
-            except UnicodeDecodeError:
-                uploaded_file.seek(0)
-                return pd.read_csv(uploaded_file, encoding="cp932")
+    if st.button("PDFから商品明細を抽出", type="primary"):
+        all_rows: list[dict] = []
+        all_audit: list[dict] = []
 
-        if filename.endswith(".xlsx"):
-            return pd.read_excel(uploaded_file)
+        progress = st.progress(0)
+        status = st.empty()
 
-        st.error("CSVまたはxlsxファイルを選択してください。")
-        return None
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for index, uploaded in enumerate(uploaded_files, start=1):
+                status.write(f"処理中：{uploaded.name}")
+                pdf_path = Path(tmpdir) / uploaded.name
+                pdf_path.write_bytes(uploaded.getvalue())
 
-    except Exception as exc:
-        st.error(f"ファイルの読み込みに失敗しました：{exc}")
-        return None
+                rows, audit = extract_pdf_rows(
+                    pdf_path=pdf_path,
+                    year=int(year),
+                    month=int(month),
+                    use_ocr=use_ocr,
+                )
+                all_rows.extend(rows)
+                all_audit.extend(audit)
+                progress.progress(index / len(uploaded_files))
 
+        st.session_state["raw_rows"] = pd.DataFrame(all_rows)
+        st.session_state["audit_rows"] = pd.DataFrame(all_audit)
+        progress.empty()
+        status.success("抽出処理が完了しました。")
 
-def normalize_columns(df):
-    """列名をシステム用に統一する"""
-    column_map = {
-        "仕入先": "仕入先",
-        "業者名": "仕入先",
-        "メーカー": "仕入先",
-        "商品名": "商品名",
-        "品名": "商品名",
-        "商品": "商品名",
-        "単価": "単価",
-        "仕入単価": "単価",
-        "価格": "単価",
-    }
+if "raw_rows" in st.session_state:
+    raw = st.session_state["raw_rows"].copy()
+    audit = st.session_state.get("audit_rows", pd.DataFrame()).copy()
 
-    renamed = {}
+    required_columns = [
+        "年度", "月", "仕入先", "店舗", "商品名", "規格", "単位",
+        "数量", "単価", "金額", "確認状態", "抽出元", "ページ", "原文"
+    ]
+    for column in required_columns:
+        if column not in raw.columns:
+            raw[column] = None
+    raw = raw[required_columns]
 
-    for col in df.columns:
-        clean_col = str(col).strip()
-        if clean_col in column_map:
-            renamed[col] = column_map[clean_col]
+    st.subheader("1. 抽出明細の確認・修正")
+    st.warning("OCRは誤読することがあります。商品名・数量・単価・金額を必ず確認してください。")
 
-    return df.rename(columns=renamed)
-
-
-def prepare_data(df, year):
-    """比較に必要な列だけを整える"""
-    df = normalize_columns(df.copy())
-
-    required = ["仕入先", "商品名", "単価"]
-    missing = [col for col in required if col not in df.columns]
-
-    if missing:
-        raise ValueError(
-            f"{year}年データに必要な列がありません：{', '.join(missing)}"
-        )
-
-    result = df[required].copy()
-
-    result["仕入先"] = result["仕入先"].astype(str).str.strip()
-    result["商品名"] = result["商品名"].astype(str).str.strip()
-
-    result["単価"] = (
-        result["単価"]
-        .astype(str)
-        .str.replace(",", "", regex=False)
-        .str.replace("円", "", regex=False)
+    edited = st.data_editor(
+        raw,
+        use_container_width=True,
+        hide_index=True,
+        num_rows="dynamic",
+        column_config={
+            "数量": st.column_config.NumberColumn(format="%.3f"),
+            "単価": st.column_config.NumberColumn(format="%.2f"),
+            "金額": st.column_config.NumberColumn(format="%.2f"),
+            "原文": st.column_config.TextColumn(width="large"),
+        },
     )
 
-    result["単価"] = pd.to_numeric(result["単価"], errors="coerce")
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("抽出明細数", len(edited))
+    c2.metric("仕入先数", edited["仕入先"].dropna().nunique())
+    c3.metric("要確認", int((edited["確認状態"] == "要確認").sum()))
+    c4.metric("単価未取得", int(pd.to_numeric(edited["単価"], errors="coerce").isna().sum()))
 
-    result = result.dropna(subset=["商品名", "単価"])
-    result = result[result["商品名"] != ""]
+    st.subheader("2. 商品マスター作成")
 
-    result = (
-        result.groupby(["仕入先", "商品名"], as_index=False)["単価"]
-        .mean()
+    if st.button("重複を統合して商品マスターを作成"):
+        master, duplicate_log = build_product_master(
+            edited,
+            year=int(year),
+            month=int(month),
+        )
+        st.session_state["product_master"] = master
+        st.session_state["duplicate_log"] = duplicate_log
+
+if "product_master" in st.session_state:
+    master = st.session_state["product_master"]
+    duplicate_log = st.session_state["duplicate_log"]
+    audit = st.session_state.get("audit_rows", pd.DataFrame())
+    raw = st.session_state["raw_rows"]
+
+    st.subheader("3. 商品マスター")
+    st.dataframe(master, use_container_width=True, hide_index=True)
+
+    m1, m2, m3 = st.columns(3)
+    m1.metric("商品数", len(master))
+    m2.metric("重複統合グループ", len(duplicate_log))
+    m3.metric("要確認商品", int((master["確認状態"] == "要確認").sum()))
+
+    if not duplicate_log.empty:
+        with st.expander("重複統合履歴"):
+            st.dataframe(duplicate_log, use_container_width=True, hide_index=True)
+
+    if not audit.empty:
+        with st.expander("抽出監査"):
+            st.dataframe(audit, use_container_width=True, hide_index=True)
+
+    excel_data = export_excel(
+        master=master,
+        raw_rows=raw,
+        duplicate_log=duplicate_log,
+        audit=audit,
+        year=int(year),
+        month=int(month),
     )
 
-    result = result.rename(columns={"単価": f"{year}年単価"})
-
-    return result
-
-
-def create_comparison(df_2025, df_2026):
-    """2025年と2026年を比較する"""
-    comparison = pd.merge(
-        df_2025,
-        df_2026,
-        on=["仕入先", "商品名"],
-        how="outer",
-    )
-
-    comparison["単価差額"] = (
-        comparison["2026年単価"] - comparison["2025年単価"]
-    )
-
-    comparison["値上がり率"] = (
-        comparison["単価差額"] / comparison["2025年単価"]
-    )
-
-    comparison["比較状況"] = "比較可能"
-
-    comparison.loc[
-        comparison["2025年単価"].isna(),
-        "比較状況",
-    ] = "2026年新規"
-
-    comparison.loc[
-        comparison["2026年単価"].isna(),
-        "比較状況",
-    ] = "2026年未仕入"
-
-    comparison.loc[
-        comparison["2025年単価"].eq(0),
-        "値上がり率",
-    ] = pd.NA
-
-    return comparison
-
-
-def create_excel_download(comparison):
-    """比較結果をExcelにする"""
-    output = BytesIO()
-
-    with pd.ExcelWriter(output, engine="xlsxwriter") as writer:
-        comparison.to_excel(
-            writer,
-            sheet_name="商品別比較",
-            index=False,
-        )
-
-        supplier_summary = (
-            comparison.dropna(subset=["値上がり率"])
-            .groupby("仕入先", as_index=False)
-            .agg(
-                商品数=("商品名", "count"),
-                平均値上がり率=("値上がり率", "mean"),
-                平均単価差額=("単価差額", "mean"),
-            )
-        )
-
-        supplier_summary.to_excel(
-            writer,
-            sheet_name="仕入先別集計",
-            index=False,
-        )
-
-        workbook = writer.book
-        percent_format = workbook.add_format({"num_format": "0.0%"})
-        money_format = workbook.add_format({"num_format": "#,##0.00"})
-
-        comparison_sheet = writer.sheets["商品別比較"]
-        comparison_sheet.set_column("A:A", 20)
-        comparison_sheet.set_column("B:B", 35)
-        comparison_sheet.set_column("C:E", 14, money_format)
-        comparison_sheet.set_column("F:F", 14, percent_format)
-        comparison_sheet.set_column("G:G", 16)
-
-        summary_sheet = writer.sheets["仕入先別集計"]
-        summary_sheet.set_column("A:A", 20)
-        summary_sheet.set_column("B:B", 10)
-        summary_sheet.set_column("C:C", 18, percent_format)
-        summary_sheet.set_column("D:D", 16, money_format)
-
-    output.seek(0)
-    return output
-
-
-col1, col2 = st.columns(2)
-
-with col1:
-    file_2025 = st.file_uploader(
-        "2025年の仕入データ",
-        type=["xlsx", "csv"],
-        key="file_2025",
-    )
-
-with col2:
-    file_2026 = st.file_uploader(
-        "2026年の仕入データ",
-        type=["xlsx", "csv"],
-        key="file_2026",
-    )
-
-
-df_raw_2025 = load_file(file_2025)
-df_raw_2026 = load_file(file_2026)
-
-if df_raw_2025 is not None:
-    with st.expander("2025年データを確認"):
-        st.dataframe(df_raw_2025, use_container_width=True)
-
-if df_raw_2026 is not None:
-    with st.expander("2026年データを確認"):
-        st.dataframe(df_raw_2026, use_container_width=True)
-
-
-if df_raw_2025 is not None and df_raw_2026 is not None:
-    try:
-        df_2025 = prepare_data(df_raw_2025, 2025)
-        df_2026 = prepare_data(df_raw_2026, 2026)
-
-        comparison = create_comparison(df_2025, df_2026)
-
-        comparable = comparison.dropna(
-            subset=["2025年単価", "2026年単価", "値上がり率"]
-        )
-
-        st.divider()
-        st.subheader("比較結果")
-
-        kpi1, kpi2, kpi3, kpi4 = st.columns(4)
-
-        kpi1.metric(
-            "比較商品数",
-            f"{len(comparable):,}件",
-        )
-
-        average_rate = comparable["値上がり率"].mean()
-
-        kpi2.metric(
-            "平均値上がり率",
-            f"{average_rate:.1%}" if pd.notna(average_rate) else "-",
-        )
-
-        price_up_count = int(
-            (comparable["単価差額"] > 0).sum()
-        )
-
-        kpi3.metric(
-            "値上がり商品",
-            f"{price_up_count:,}件",
-        )
-
-        new_count = int(
-            (comparison["比較状況"] == "2026年新規").sum()
-        )
-
-        kpi4.metric(
-            "2026年新規商品",
-            f"{new_count:,}件",
-        )
-
-        supplier_options = sorted(
-            comparison["仕入先"].dropna().unique().tolist()
-        )
-
-        selected_suppliers = st.multiselect(
-            "仕入先で絞り込み",
-            supplier_options,
-        )
-
-        filtered = comparison.copy()
-
-        if selected_suppliers:
-            filtered = filtered[
-                filtered["仕入先"].isin(selected_suppliers)
-            ]
-
-        min_rate = st.slider(
-            "表示する最低値上がり率",
-            min_value=-100,
-            max_value=200,
-            value=-100,
-            step=1,
-            format="%d%%",
-        )
-
-        filtered = filtered[
-            filtered["値上がり率"].isna()
-            | (filtered["値上がり率"] >= min_rate / 100)
-        ]
-
-        display_df = filtered.copy()
-
-        display_df["2025年単価"] = display_df["2025年単価"].round(2)
-        display_df["2026年単価"] = display_df["2026年単価"].round(2)
-        display_df["単価差額"] = display_df["単価差額"].round(2)
-        display_df["値上がり率"] = (
-            display_df["値上がり率"] * 100
-        ).round(1)
-
-        display_df = display_df.rename(
-            columns={"値上がり率": "値上がり率（%）"}
-        )
-
-        st.dataframe(
-            display_df.sort_values(
-                "値上がり率（%）",
-                ascending=False,
-                na_position="last",
-            ),
-            use_container_width=True,
-            hide_index=True,
-        )
-
-        chart_data = (
-            comparable.sort_values(
-                "値上がり率",
-                ascending=False,
-            )
-            .head(20)
-            .copy()
-        )
-
-        if not chart_data.empty:
-            chart_data["表示名"] = (
-                chart_data["仕入先"]
-                + "｜"
-                + chart_data["商品名"]
-            )
-
-            fig = px.bar(
-                chart_data,
-                x="値上がり率",
-                y="表示名",
-                orientation="h",
-                title="値上がり率 上位20商品",
-                labels={
-                    "値上がり率": "値上がり率",
-                    "表示名": "商品",
-                },
-            )
-
-            fig.update_layout(
-                yaxis={"categoryorder": "total ascending"},
-                xaxis_tickformat=".0%",
-            )
-
-            st.plotly_chart(fig, use_container_width=True)
-
-        excel_data = create_excel_download(comparison)
-
-        st.download_button(
-            label="比較結果をExcelでダウンロード",
-            data=excel_data,
-            file_name="ノラネコ原価比較結果.xlsx",
-            mime=(
-                "application/vnd.openxmlformats-officedocument."
-                "spreadsheetml.sheet"
-            ),
-        )
-
-    except ValueError as exc:
-        st.error(str(exc))
-
-        st.info(
-            "アップロードするファイルには、"
-            "「仕入先」「商品名」「単価」の3列が必要です。"
-        )
-
-    except Exception as exc:
-        st.error(f"処理中にエラーが発生しました：{exc}")
-
-else:
-    st.info(
-        "2025年と2026年のExcelまたはCSVを"
-        "それぞれアップロードしてください。"
+    st.download_button(
+        "商品マスターExcelをダウンロード",
+        data=excel_data,
+        file_name=f"ノラネコ{int(year)}年{int(month)}月_商品マスター_Ver5.0.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
